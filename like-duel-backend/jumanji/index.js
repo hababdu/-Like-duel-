@@ -303,8 +303,8 @@ export function registerJumanjiHandlers(io) {
           if(!rows[0]) return null;
           const room = rowToRoom(rows[0]);
           room.players = room.players.filter(p=>p.tgId!==tgId);
-          if(!room.players.length){ await client.query('DELETE FROM jumanji_rooms WHERE id = $1', [room._id]); return { room, deleted: true }; }
-          if(room.hostId===tgId) room.hostId=room.players[0].tgId;
+          if(!room.players.some(p => !p.isBot)){ await client.query('DELETE FROM jumanji_rooms WHERE id = $1', [room._id]); return { room, deleted: true }; }
+          if(room.hostId===tgId) room.hostId=room.players.find(p => !p.isBot).tgId;
           await saveRoom(client, room);
           return { room, deleted: false };
         });
