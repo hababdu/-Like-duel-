@@ -1,5 +1,5 @@
-import mongoose from 'mongoose';
 import crypto from 'crypto';
+import { pool, tx, isUniqueViolation } from '../db.js';
 
 const MIN_PLAYERS = 3;
 const MAX_PLAYERS = 12;
@@ -15,42 +15,90 @@ const WORD_PAIRS = [
   { category: 'Buyumlar', word: 'Soyabon' }
 ];
 
-const PlayerSchema = new mongoose.Schema({
-  tgId: { type: String, required: true },
-  displayName: { type: String, required: true },
-  isHost: { type: Boolean, default: false },
-  isReady: { type: Boolean, default: false },
-  clue: { type: String, default: '' },
-  socketId: { type: String, default: '' },
-  role: { type: String, enum: ['player', 'imposter'], default: 'player' },
-  secretWord: { type: String, default: '' },
-  joinedAt: { type: Date, default: Date.now }
-}, { _id: false });
+// Xona hujjati (oddiy obyekt). Jadval: imposter_rooms (players/votes - jsonb).
+class ImposterRoom {
+  constructor(data = {}) {
+    this._id = data._id || null;
+    this.roomCode = data.roomCode;
+    this.hostId = data.hostId;
+    this.matchingSize = data.matchingSize ?? null;
+    this.matchKey = data.matchKey ?? null;
+    this.status = data.status || 'lobby';
+    this.phase = data.phase || 'lobby';
+    this.category = data.category || '';
+    this.word = data.word || '';
+    this.players = (data.players || []).map(normalizePlayer);
+    this.votes = data.votes || [];
+    this.winner = data.winner || '';
+    this.createdAt = data.createdAt || new Date();
+    this.startedAt = data.startedAt || null;
+    this.finishedAt = data.finishedAt || null;
+  }
+}
 
-const VoteSchema = new mongoose.Schema({
-  voterId: { type: String, required: true },
-  targetId: { type: String, required: true }
-}, { _id: false });
+function normalizePlayer(p) {
+  return {
+    tgId: p.tgId,
+    displayName: p.displayName,
+    isHost: p.isHost ?? false,
+    isReady: p.isReady ?? false,
+    clue: p.clue ?? '',
+    socketId: p.socketId ?? '',
+    role: p.role ?? 'player',
+    secretWord: p.secretWord ?? '',
+    joinedAt: p.joinedAt || new Date().toISOString()
+  };
+}
 
-const ImposterRoomSchema = new mongoose.Schema({
-  roomCode: { type: String, required: true, unique: true, index: true },
-  hostId: { type: String, required: true, index: true },
-  matchingSize: { type: Number, min: MIN_PLAYERS, max: MAX_PLAYERS, default: null },
-  matchKey: { type: String, unique: true, sparse: true },
-  status: { type: String, enum: ['lobby', 'active', 'finished'], default: 'lobby', index: true },
-  phase: { type: String, enum: ['lobby', 'clue', 'discussion', 'voting', 'results'], default: 'lobby' },
-  category: { type: String, default: '' },
-  word: { type: String, default: '' },
-  players: { type: [PlayerSchema], default: [] },
-  votes: { type: [VoteSchema], default: [] },
-  winner: { type: String, enum: ['crew', 'imposter', ''], default: '' },
-  createdAt: { type: Date, default: Date.now },
-  startedAt: { type: Date, default: null },
-  finishedAt: { type: Date, default: null }
-}, { timestamps: true });
+function rowToRoom(row) {
+  if (!row) return null;
+  return new ImposterRoom({
+    _id: row.id, roomCode: row.room_code, hostId: row.host_id, matchingSize: row.matching_size,
+    matchKey: row.match_key, status: row.status, phase: row.phase, category: row.category, word: row.word,
+    players: row.players, votes: row.votes, winner: row.winner, createdAt: row.created_at,
+    startedAt: row.started_at, finishedAt: row.finished_at
+  });
+}
 
-const ImposterRoom = mongoose.models.ImposterRoom
-  || mongoose.model('ImposterRoom', ImposterRoomSchema);
+const holdsPlayer = (tgId) => JSON.stringify([{ tgId }]);
+
+async function loadRoom(whereSql, params, runner = pool) {
+  const { rows } = await runner.query(`SELECT * FROM imposter_rooms WHERE ${whereSql} LIMIT 1`, params);
+  return rowToRoom(rows[0]);
+}
+
+async function insertRoom(runner, room) {
+  const { rows } = await runner.query(
+    `INSERT INTO imposter_rooms (id, room_code, host_id, matching_size, match_key, status, phase, category, word, players, votes, winner)
+     VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING *`,
+    [room.roomCode, room.hostId, room.matchingSize, room.matchKey, room.status, room.phase, room.category,
+     room.word, JSON.stringify(room.players), JSON.stringify(room.votes), room.winner]
+  );
+  return rowToRoom(rows[0]);
+}
+
+async function saveRoom(client, room) {
+  await client.query(
+    `UPDATE imposter_rooms SET host_id=$2, matching_size=$3, match_key=$4, status=$5, phase=$6, category=$7, word=$8,
+       players=$9, votes=$10, winner=$11, started_at=$12, finished_at=$13, updated_at=now() WHERE id=$1`,
+    [room._id, room.hostId, room.matchingSize, room.matchKey, room.status, room.phase, room.category, room.word,
+     JSON.stringify(room.players), JSON.stringify(room.votes), room.winner, room.startedAt, room.finishedAt]
+  );
+}
+
+// Atomik o'zgartirish: qatorni qulflaydi (FOR UPDATE), mutator(room) ni bajaradi va saqlaydi.
+// mutator `false` qaytarsa (shart bajarilmagan) hech narsa yozilmaydi va null qaytadi.
+// Bu Mongo'dagi shartli findOneAndUpdate o'rnini bosadi.
+async function mutateRoom(whereSql, params, mutator) {
+  return tx(async (client) => {
+    const { rows } = await client.query(`SELECT * FROM imposter_rooms WHERE ${whereSql} LIMIT 1 FOR UPDATE`, params);
+    if (!rows[0]) return null;
+    const room = rowToRoom(rows[0]);
+    if (mutator(room) === false) return null;
+    await saveRoom(client, room);
+    return room;
+  });
+}
 
 function makeRoomCode() {
   // Avoid ambiguous characters (0/O and 1/I).
@@ -128,29 +176,41 @@ function playerName(tgId) {
 }
 
 async function findPlayerRoom(tgId, roomCode) {
-  const query = roomCode
-    ? { roomCode: String(roomCode).trim().toUpperCase(), 'players.tgId': tgId }
-    : { 'players.tgId': tgId, status: { $in: ['lobby', 'active'] } };
-  return ImposterRoom.findOne(query);
+  if (roomCode) {
+    return loadRoom('room_code = $1 AND players @> $2::jsonb ORDER BY created_at DESC',
+      [String(roomCode).trim().toUpperCase(), holdsPlayer(tgId)]);
+  }
+  return loadRoom(`players @> $1::jsonb AND status IN ('lobby','active') ORDER BY created_at DESC`, [holdsPlayer(tgId)]);
 }
 
+const MATCH_WHERE = `status = 'lobby' AND matching_size = $1 AND match_key = $2 AND NOT (players @> $3::jsonb)
+  AND jsonb_array_length(players) < $1 ORDER BY created_at ASC`;
 
-async function startMatchedGame(io, room) {
-  if (!room || room.status !== 'lobby' || !room.matchingSize || room.players.length !== room.matchingSize) return null;
+function pickWordAndRoles(room, extra = {}) {
   const selected = WORD_PAIRS[crypto.randomInt(0, WORD_PAIRS.length)];
   const imposterIndex = crypto.randomInt(0, room.players.length);
-  const players = room.players.map((player, index) => ({
-    ...player.toObject(),
-    isReady: true,
+  room.players = room.players.map((player, index) => ({
+    ...player,
+    ...extra,
     role: index === imposterIndex ? 'imposter' : 'player',
     secretWord: index === imposterIndex ? '' : selected.word,
     clue: ''
   }));
-  const started = await ImposterRoom.findOneAndUpdate(
-    { _id: room._id, status: 'lobby', matchingSize: room.matchingSize, $expr: { $eq: [{ $size: '$players' }, room.matchingSize] } },
-    { $set: { status: 'active', phase: 'clue', category: selected.category, word: selected.word, players, votes: [], startedAt: new Date() }, $unset: { matchKey: 1 } },
-    { new: true }
-  );
+  room.status = 'active';
+  room.phase = 'clue';
+  room.category = selected.category;
+  room.word = selected.word;
+  room.votes = [];
+  room.startedAt = new Date();
+}
+
+async function startMatchedGame(io, room) {
+  if (!room || room.status !== 'lobby' || !room.matchingSize || room.players.length !== room.matchingSize) return null;
+  const started = await mutateRoom('id = $1', [room._id], (r) => {
+    if (r.status !== 'lobby' || r.matchingSize !== room.matchingSize || r.players.length !== room.matchingSize) return false;
+    pickWordAndRoles(r, { isReady: true });
+    r.matchKey = null;
+  });
   if (!started) return null;
   for (const player of started.players) {
     const recipient = io.sockets.sockets.get(player.socketId);
@@ -166,6 +226,12 @@ export function registerImposterHandlers(io) {
     const tgId = String(socket.data.tgId || '');
     if (!tgId) return;
 
+    const newPlayer = (extra) => normalizePlayer({ tgId, displayName: playerName(tgId), socketId: socket.id, ...extra });
+    const setSocketId = (room, id) => {
+      const me = room.players.find((p) => p.tgId === tgId);
+      if (!me) return false;
+      me.socketId = id;
+    };
 
     socket.on('imposter:find_match', async (payload = {}, ack) => {
       try {
@@ -175,27 +241,23 @@ export function registerImposterHandlers(io) {
         }
         const existing = await findPlayerRoom(tgId);
         if (existing) return fail(ack, 'ALREADY_IN_ROOM', 'Siz allaqachon faol xona yoki navbatdasiz.');
-        let room = await ImposterRoom.findOneAndUpdate(
-          { status: 'lobby', matchingSize: requestedSize, matchKey: `match:${requestedSize}`, 'players.tgId': { $ne: tgId }, $expr: { $lt: [{ $size: '$players' }, requestedSize] } },
-          { $push: { players: { tgId, displayName: playerName(tgId), isReady: true, socketId: socket.id } } },
-          { new: true, sort: { createdAt: 1 } }
-        );
+        const matchKey = `match:${requestedSize}`;
+        const joinOpen = () => mutateRoom(MATCH_WHERE, [requestedSize, matchKey, holdsPlayer(tgId)], (r) => {
+          r.players.push(newPlayer({ isReady: true }));
+        });
+        let room = await joinOpen();
         if (!room) {
           try {
-            room = await ImposterRoom.create({
+            room = await insertRoom(pool, new ImposterRoom({
               roomCode: makeRoomCode(),
               hostId: tgId,
               matchingSize: requestedSize,
-              matchKey: `match:${requestedSize}`,
-              players: [{ tgId, displayName: playerName(tgId), isHost: true, isReady: true, socketId: socket.id }]
-            });
+              matchKey,
+              players: [newPlayer({ isHost: true, isReady: true })]
+            }));
           } catch (error) {
-            if (error?.code !== 11000) throw error;
-            room = await ImposterRoom.findOneAndUpdate(
-              { status: 'lobby', matchingSize: requestedSize, matchKey: `match:${requestedSize}`, 'players.tgId': { $ne: tgId }, $expr: { $lt: [{ $size: '$players' }, requestedSize] } },
-              { $push: { players: { tgId, displayName: playerName(tgId), isReady: true, socketId: socket.id } } },
-              { new: true, sort: { createdAt: 1 } }
-            );
+            if (!isUniqueViolation(error)) throw error;
+            room = await joinOpen();
             if (!room) throw error;
           }
         }
@@ -210,21 +272,25 @@ export function registerImposterHandlers(io) {
       }
     });
 
-
     socket.on('imposter:cancel_match', async (payload = {}, ack) => {
       try {
-        const room = await ImposterRoom.findOne({ 'players.tgId': tgId, status: 'lobby', matchingSize: { $ne: null } });
-        if (!room) return reply(ack, { ok: true, cancelled: false });
-        const remaining = room.players.filter((player) => player.tgId !== tgId);
-        if (!remaining.length) {
-          await ImposterRoom.deleteOne({ _id: room._id, status: 'lobby' });
-        } else {
-          await ImposterRoom.updateOne(
-            { _id: room._id, status: 'lobby', 'players.tgId': tgId },
-            { $pull: { players: { tgId } } }
-          );
-        }
-        socket.leave(room.roomCode);
+        const found = await tx(async (client) => {
+          const { rows } = await client.query(
+            `SELECT * FROM imposter_rooms WHERE players @> $1::jsonb AND status = 'lobby' AND matching_size IS NOT NULL
+             ORDER BY created_at DESC LIMIT 1 FOR UPDATE`, [holdsPlayer(tgId)]);
+          if (!rows[0]) return null;
+          const room = rowToRoom(rows[0]);
+          const remaining = room.players.filter((player) => player.tgId !== tgId);
+          if (!remaining.length) {
+            await client.query('DELETE FROM imposter_rooms WHERE id = $1', [room._id]);
+          } else {
+            room.players = remaining;
+            await saveRoom(client, room);
+          }
+          return room;
+        });
+        if (!found) return reply(ack, { ok: true, cancelled: false });
+        socket.leave(found.roomCode);
         reply(ack, { ok: true, cancelled: true });
       } catch (error) {
         console.error('[Imposter] cancel_match:', error.message);
@@ -239,14 +305,14 @@ export function registerImposterHandlers(io) {
         let room;
         for (let attempt = 0; attempt < 5; attempt += 1) {
           try {
-            room = await ImposterRoom.create({
+            room = await insertRoom(pool, new ImposterRoom({
               roomCode: makeRoomCode(),
               hostId: tgId,
-              players: [{ tgId, displayName: playerName(tgId), isHost: true, isReady: false, socketId: socket.id }]
-            });
+              players: [newPlayer({ isHost: true, isReady: false })]
+            }));
             break;
           } catch (error) {
-            if (error?.code !== 11000 || attempt === 4) throw error;
+            if (!isUniqueViolation(error) || attempt === 4) throw error;
           }
         }
         await socket.join(room.roomCode);
@@ -267,17 +333,15 @@ export function registerImposterHandlers(io) {
         if (existing) {
           if (existing.roomCode !== code) return fail(ack, 'ALREADY_IN_ROOM', 'Avval joriy xonadan chiqing.');
           await socket.join(code);
-          await ImposterRoom.updateOne({ roomCode: code, 'players.tgId': tgId }, { $set: { 'players.$.socketId': socket.id } });
-          const refreshed = await ImposterRoom.findOne({ roomCode: code });
+          const refreshed = await mutateRoom('room_code = $1', [code], (r) => setSocketId(r, socket.id));
           reply(ack, { ok: true, room: publicRoom(refreshed), privateRole: privateRole(refreshed, tgId) });
           socket.emit('imposter:room_updated', publicRoom(refreshed));
           return;
         }
-        const room = await ImposterRoom.findOneAndUpdate(
-          { roomCode: code, status: 'lobby', $expr: { $lt: [{ $size: '$players' }, MAX_PLAYERS] }, 'players.tgId': { $ne: tgId } },
-          { $push: { players: { tgId, displayName: playerName(tgId), isReady: false, socketId: socket.id } } },
-          { new: true }
-        );
+        const room = await mutateRoom(`room_code = $1 AND status = 'lobby'`, [code], (r) => {
+          if (r.players.length >= MAX_PLAYERS || r.players.some((p) => p.tgId === tgId)) return false;
+          r.players.push(newPlayer({ isReady: false }));
+        });
         if (!room) return fail(ack, 'ROOM_UNAVAILABLE', 'Xona topilmadi yoki unga qo‘shilish mumkin emas.');
         await socket.join(code);
         emitRoom(io, room);
@@ -292,11 +356,12 @@ export function registerImposterHandlers(io) {
       try {
         const room = await findPlayerRoom(tgId, payload.roomCode);
         if (!room || room.status !== 'lobby') return fail(ack, 'ROOM_NOT_FOUND', 'Faol kutish xonasi topilmadi.');
-        const result = await ImposterRoom.updateOne(
-          { _id: room._id, status: 'lobby', 'players.tgId': tgId },
-          { $set: { 'players.$.isReady': Boolean(payload.isReady), 'players.$.socketId': socket.id } }
-        );
-        const updated = await ImposterRoom.findById(room._id);
+        const updated = await mutateRoom(`id = $1 AND status = 'lobby'`, [room._id], (r) => {
+          const me = r.players.find((p) => p.tgId === tgId);
+          if (!me) return false;
+          me.isReady = Boolean(payload.isReady);
+          me.socketId = socket.id;
+        }) || await loadRoom('id = $1', [room._id]);
         emitRoom(io, updated);
         reply(ack, { ok: true, room: publicRoom(updated) });
       } catch (error) {
@@ -313,19 +378,9 @@ export function registerImposterHandlers(io) {
         if (room.players.length < MIN_PLAYERS) return fail(ack, 'NOT_ENOUGH_PLAYERS', `O‘yinni boshlash uchun kamida ${MIN_PLAYERS} o‘yinchi kerak.`);
         if (room.players.some((player) => !player.isReady)) return fail(ack, 'PLAYERS_NOT_READY', 'Barcha o‘yinchilar tayyor bo‘lishi kerak.');
 
-        const selected = WORD_PAIRS[crypto.randomInt(0, WORD_PAIRS.length)];
-        const imposterIndex = crypto.randomInt(0, room.players.length);
-        const players = room.players.map((player, index) => ({
-          ...player.toObject(),
-          role: index === imposterIndex ? 'imposter' : 'player',
-          secretWord: index === imposterIndex ? '' : selected.word,
-          clue: ''
-        }));
-        const started = await ImposterRoom.findOneAndUpdate(
-          { _id: room._id, status: 'lobby', hostId: tgId },
-          { $set: { status: 'active', phase: 'clue', category: selected.category, word: selected.word, players, votes: [], startedAt: new Date() } },
-          { new: true }
-        );
+        const started = await mutateRoom(`id = $1 AND status = 'lobby' AND host_id = $2`, [room._id, tgId], (r) => {
+          pickWordAndRoles(r);
+        });
         if (!started) return fail(ack, 'START_CONFLICT', 'O‘yin holati o‘zgardi. Xonani yangilang.');
         for (const player of started.players) {
           const recipient = io.sockets.sockets.get(player.socketId);
@@ -344,8 +399,7 @@ export function registerImposterHandlers(io) {
         const room = await findPlayerRoom(tgId, payload.roomCode);
         if (!room) return fail(ack, 'ROOM_NOT_FOUND', 'Siz uchun faol xona topilmadi.');
         await socket.join(room.roomCode);
-        await ImposterRoom.updateOne({ _id: room._id, 'players.tgId': tgId }, { $set: { 'players.$.socketId': socket.id } });
-        const refreshed = await ImposterRoom.findById(room._id);
+        const refreshed = await mutateRoom('id = $1', [room._id], (r) => setSocketId(r, socket.id)) || room;
         const state = publicRoom(refreshed);
         const role = privateRole(refreshed, tgId);
         socket.emit('imposter:room_updated', state);
@@ -363,11 +417,11 @@ export function registerImposterHandlers(io) {
         if (!room || room.status !== 'active' || room.phase !== 'clue') return fail(ack, 'CLUE_CLOSED', 'Maslahat yuborish vaqti emas.');
         const clue = String(payload.clue || '').trim().slice(0, 80);
         if (!clue) return fail(ack, 'EMPTY_CLUE', 'Maslahat matnini kiriting.');
-        const updated = await ImposterRoom.findOneAndUpdate(
-          { _id: room._id, status: 'active', phase: 'clue', players: { $elemMatch: { tgId, clue: '' } } },
-          { $set: { 'players.$.clue': clue } },
-          { new: true }
-        );
+        const updated = await mutateRoom(`id = $1 AND status = 'active' AND phase = 'clue'`, [room._id], (r) => {
+          const me = r.players.find((p) => p.tgId === tgId && p.clue === '');
+          if (!me) return false;
+          me.clue = clue;
+        });
         if (!updated) return fail(ack, 'CLUE_ALREADY_SENT', 'Siz maslahat yuborib bo‘lgansiz.');
         emitRoom(io, updated);
         reply(ack, { ok: true, submitted: true });
@@ -384,11 +438,10 @@ export function registerImposterHandlers(io) {
         if (room.hostId !== tgId) return fail(ack, 'HOST_ONLY', 'Bosqichni faqat xona egasi o‘zgartiradi.');
         const next = { clue: 'discussion', discussion: 'voting' }[room.phase];
         if (!next) return fail(ack, 'INVALID_PHASE', 'Bu bosqichdan keyin o‘tib bo‘lmaydi.');
-        const updated = await ImposterRoom.findOneAndUpdate(
-          { _id: room._id, status: 'active', phase: room.phase, hostId: tgId },
-          { $set: { phase: next, ...(next === 'voting' ? { votes: [] } : {}) } },
-          { new: true }
-        );
+        const updated = await mutateRoom(`id = $1 AND status = 'active' AND phase = $2 AND host_id = $3`, [room._id, room.phase, tgId], (r) => {
+          r.phase = next;
+          if (next === 'voting') r.votes = [];
+        });
         if (!updated) return fail(ack, 'PHASE_CONFLICT', 'O‘yin bosqichi o‘zgargan. Holatni yangilang.');
         emitRoom(io, updated);
         reply(ack, { ok: true, room: publicRoom(updated) });
@@ -405,38 +458,39 @@ export function registerImposterHandlers(io) {
         const targetId = String(payload.targetId || '');
         if (!room.players.some((p) => p.tgId === targetId)) return fail(ack, 'INVALID_TARGET', 'Tanlangan o‘yinchi bu xonada yo‘q.');
         if (targetId === tgId) return fail(ack, 'SELF_VOTE', 'O‘zingizga ovoz bera olmaysiz.');
-        const updated = await ImposterRoom.findOneAndUpdate(
-          { _id: room._id, status: 'active', phase: 'voting', 'players.tgId': tgId, 'votes.voterId': { $ne: tgId } },
-          { $push: { votes: { voterId: tgId, targetId } } },
-          { new: true }
-        );
-        if (!updated) return fail(ack, 'ALREADY_VOTED', 'Siz ovoz berib bo‘lgansiz.');
-        const publicState = publicRoom(updated);
-        io.to(updated.roomCode).emit('imposter:vote_progress', { votesSubmitted: updated.votes.length, totalPlayers: updated.players.length });
-        if (updated.votes.length === updated.players.length) {
-          const counts = new Map();
-          updated.votes.forEach((vote) => counts.set(vote.targetId, (counts.get(vote.targetId) || 0) + 1));
-          const maxVotes = Math.max(...counts.values());
-          const leaders = [...counts.entries()].filter(([, count]) => count === maxVotes).map(([id]) => id);
-          const eliminatedId = leaders.length === 1 ? leaders[0] : null;
-          const eliminated = eliminatedId ? updated.players.find((p) => p.tgId === eliminatedId) : null;
-          const winner = eliminated?.role === 'imposter' ? 'crew' : 'imposter';
-          const finished = await ImposterRoom.findOneAndUpdate(
-            { _id: updated._id, status: 'active', phase: 'voting', 'votes.voterId': { $exists: true } },
-            { $set: { status: 'finished', phase: 'results', winner, finishedAt: new Date() } },
-            { new: true }
-          );
-          if (finished) {
-            io.to(finished.roomCode).emit('imposter:game_result', {
-              winner,
-              eliminatedPlayerId: eliminatedId,
-              eliminatedRole: eliminated?.role || 'unknown',
-              votes: finished.votes.map((vote) => ({ targetId: vote.targetId })),
-              room: publicRoom(finished)
-            });
+
+        // Ovoz yozish va (oxirgi ovoz bo'lsa) o'yinni yakunlash bitta tranzaksiyada
+        let finishedInfo = null;
+        const updated = await mutateRoom(`id = $1 AND status = 'active' AND phase = 'voting'`, [room._id], (r) => {
+          if (!r.players.some((p) => p.tgId === tgId) || r.votes.some((v) => v.voterId === tgId)) return false;
+          r.votes.push({ voterId: tgId, targetId });
+          if (r.votes.length === r.players.length) {
+            const counts = new Map();
+            r.votes.forEach((vote) => counts.set(vote.targetId, (counts.get(vote.targetId) || 0) + 1));
+            const maxVotes = Math.max(...counts.values());
+            const leaders = [...counts.entries()].filter(([, count]) => count === maxVotes).map(([id]) => id);
+            const eliminatedId = leaders.length === 1 ? leaders[0] : null;
+            const eliminated = eliminatedId ? r.players.find((p) => p.tgId === eliminatedId) : null;
+            const winner = eliminated?.role === 'imposter' ? 'crew' : 'imposter';
+            r.status = 'finished';
+            r.phase = 'results';
+            r.winner = winner;
+            r.finishedAt = new Date();
+            finishedInfo = { winner, eliminatedId, eliminatedRole: eliminated?.role || 'unknown' };
           }
+        });
+        if (!updated) return fail(ack, 'ALREADY_VOTED', 'Siz ovoz berib bo‘lgansiz.');
+        io.to(updated.roomCode).emit('imposter:vote_progress', { votesSubmitted: updated.votes.length, totalPlayers: updated.players.length });
+        if (finishedInfo) {
+          io.to(updated.roomCode).emit('imposter:game_result', {
+            winner: finishedInfo.winner,
+            eliminatedPlayerId: finishedInfo.eliminatedId,
+            eliminatedRole: finishedInfo.eliminatedRole,
+            votes: updated.votes.map((vote) => ({ targetId: vote.targetId })),
+            room: publicRoom(updated)
+          });
         }
-        reply(ack, { ok: true, votesSubmitted: updated.votes.length, room: publicState });
+        reply(ack, { ok: true, votesSubmitted: updated.votes.length, room: publicRoom(updated) });
       } catch (error) {
         console.error('[Imposter] vote:', error.message);
         fail(ack, 'VOTE_FAILED', 'Ovoz saqlanmadi. Qayta urinib ko‘ring.');
@@ -448,25 +502,26 @@ export function registerImposterHandlers(io) {
         const room = await findPlayerRoom(tgId, payload.roomCode);
         if (!room) return reply(ack, { ok: true });
         if (room.status !== 'lobby') return fail(ack, 'GAME_IN_PROGRESS', 'O‘yin boshlanganidan keyin xonani tark etib bo‘lmaydi.');
-        const remaining = room.players.filter((player) => player.tgId !== tgId);
-        if (!remaining.length) {
-          await ImposterRoom.deleteOne({ _id: room._id, status: 'lobby' });
-          socket.leave(room.roomCode);
-          return reply(ack, { ok: true, deleted: true });
-        }
-        const nextHost = room.hostId === tgId ? remaining[0].tgId : room.hostId;
-        const updatedPlayers = remaining.map((player) => ({
-          ...player.toObject(),
-          isHost: player.tgId === nextHost
-        }));
-        const updated = await ImposterRoom.findOneAndUpdate(
-          { _id: room._id, status: 'lobby' },
-          { $set: { players: updatedPlayers, hostId: nextHost } },
-          { new: true }
-        );
+        const outcome = await tx(async (client) => {
+          const { rows } = await client.query(`SELECT * FROM imposter_rooms WHERE id = $1 AND status = 'lobby' FOR UPDATE`, [room._id]);
+          if (!rows[0]) return { deleted: false, room: null };
+          const locked = rowToRoom(rows[0]);
+          const remaining = locked.players.filter((player) => player.tgId !== tgId);
+          if (!remaining.length) {
+            await client.query('DELETE FROM imposter_rooms WHERE id = $1', [locked._id]);
+            return { deleted: true, room: locked };
+          }
+          const nextHost = locked.hostId === tgId ? remaining[0].tgId : locked.hostId;
+          locked.players = remaining.map((player) => ({ ...player, isHost: player.tgId === nextHost }));
+          locked.hostId = nextHost;
+          await saveRoom(client, locked);
+          return { deleted: false, room: locked };
+        });
         socket.leave(room.roomCode);
-        emitRoom(io, updated);
-        reply(ack, { ok: true, room: publicRoom(updated) });
+        if (outcome.deleted) return reply(ack, { ok: true, deleted: true });
+        if (!outcome.room) return reply(ack, { ok: true });
+        emitRoom(io, outcome.room);
+        reply(ack, { ok: true, room: publicRoom(outcome.room) });
       } catch (error) {
         console.error('[Imposter] leave_room:', error.message);
         fail(ack, 'LEAVE_FAILED', 'Xonadan chiqib bo‘lmadi.');
@@ -477,7 +532,11 @@ export function registerImposterHandlers(io) {
       try {
         const room = await findPlayerRoom(tgId);
         if (!room || room.status !== 'lobby') return;
-        await ImposterRoom.updateOne({ _id: room._id, 'players.tgId': tgId, 'players.socketId': socket.id }, { $set: { 'players.$.socketId': '' } });
+        await mutateRoom(`id = $1 AND status = 'lobby'`, [room._id], (r) => {
+          const me = r.players.find((p) => p.tgId === tgId && p.socketId === socket.id);
+          if (!me) return false;
+          me.socketId = '';
+        });
       } catch (error) {
         console.error('[Imposter] disconnect cleanup:', error.message);
       }

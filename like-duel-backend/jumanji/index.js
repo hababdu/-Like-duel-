@@ -1,4 +1,4 @@
-import mongoose from 'mongoose';
+import { pool, tx, isUniqueViolation } from '../db.js';
 import crypto from 'crypto';
 
 const MIN_PLAYERS = 2;
@@ -16,41 +16,51 @@ const EVENTS = [
   { type: 'reward', title: 'Xazina sandig‘i', prompt: 'Siz xazina topdingiz! Bonus qadam olasiz.', options: [], answer: null, success: 2, failure: 0 },
   { type: 'logic', title: 'Sirli belgilar', prompt: 'Ketma-ketlikni davom ettiring: 2, 4, 8, 16, ?', options: ['18', '24', '32'], answer: 2, success: 2, failure: 0 }
 ];
-const PlayerSchema = new mongoose.Schema({
-  tgId: { type: String, required: true },
-  name: { type: String, default: 'O‘yinchi' },
-  heroId: { type: String, default: 'scout' },
-  position: { type: Number, default: 0 },
-  score: { type: Number, default: 0 },
-  socketId: { type: String, default: '' },
-  abilityUsed: { type: Boolean, default: false }
-}, { _id: false });
-const RoomSchema = new mongoose.Schema({
-  code: { type: String, unique: true, index: true },
-  hostId: String,
-  status: { type: String, enum: ['lobby', 'active', 'finished'], default: 'lobby' },
-  players: { type: [PlayerSchema], default: [] },
-  turnIndex: { type: Number, default: 0 },
-  lastRoll: { type: Number, default: 0 },
-  currentEvent: { type: mongoose.Schema.Types.Mixed, default: null },
-  winnerId: { type: String, default: '' },
-  createdAt: { type: Date, default: Date.now }
-}, { timestamps: true });
-const Room = mongoose.models.JumanjiRoom || mongoose.model('JumanjiRoom', RoomSchema);
-const HistorySchema = new mongoose.Schema({
-  roomCode: { type: String, required: true, unique: true },
-  winnerId: { type: String, default: '' },
-  players: [{ tgId: String, name: String, heroId: String, position: Number, score: Number }],
-  finishedAt: { type: Date, default: Date.now }
+
+// Jadvallar: jumanji_rooms (players/current_event - jsonb), jumanji_history
+const normPlayer = (p) => ({
+  tgId: p.tgId, name: p.name ?? 'O‘yinchi', heroId: p.heroId ?? 'scout', position: p.position ?? 0,
+  score: p.score ?? 0, socketId: p.socketId ?? '', abilityUsed: p.abilityUsed ?? false
 });
-const History = mongoose.models.JumanjiHistory || mongoose.model('JumanjiHistory', HistorySchema);
+const rowToRoom = (row) => row && ({
+  _id: row.id, code: row.code, hostId: row.host_id, status: row.status,
+  players: (row.players || []).map(normPlayer), turnIndex: row.turn_index, lastRoll: row.last_roll,
+  currentEvent: row.current_event, winnerId: row.winner_id, createdAt: row.created_at
+});
+const holds = (tgId) => JSON.stringify([{ tgId }]);
+
+async function findRoom(whereSql, params, runner = pool) {
+  const { rows } = await runner.query(`SELECT * FROM jumanji_rooms WHERE ${whereSql} LIMIT 1`, params);
+  return rowToRoom(rows[0]);
+}
+async function saveRoom(client, room) {
+  await client.query(
+    `UPDATE jumanji_rooms SET host_id=$2, status=$3, players=$4, turn_index=$5, last_roll=$6, current_event=$7,
+       winner_id=$8, updated_at=now() WHERE id=$1`,
+    [room._id, room.hostId, room.status, JSON.stringify(room.players), room.turnIndex, room.lastRoll,
+     room.currentEvent == null ? null : JSON.stringify(room.currentEvent), room.winnerId]
+  );
+}
+// Qatorni qulflab (FOR UPDATE) mutator(room) ni bajaradi, o'zgarishni saqlaydi.
+// mutator { fail: 'xabar' } qaytarsa hech narsa yozilmaydi. Natija: { room, out } yoki { error } yoki null (topilmadi)
+async function mutateRoom(whereSql, params, mutator) {
+  return tx(async (client) => {
+    const { rows } = await client.query(`SELECT * FROM jumanji_rooms WHERE ${whereSql} LIMIT 1 FOR UPDATE`, params);
+    if (!rows[0]) return null;
+    const room = rowToRoom(rows[0]);
+    const out = await mutator(room, client);
+    if (out && out.fail) return { error: out.fail };
+    await saveRoom(client, room);
+    return { room, out };
+  });
+}
 async function persistResult(room) {
   if (room.status !== 'finished') return;
-  await History.updateOne({ roomCode: room.code }, { $setOnInsert: {
-    roomCode: room.code, winnerId: room.winnerId,
-    players: room.players.map(p => ({ tgId:p.tgId, name:p.name, heroId:p.heroId, position:p.position, score:p.score })),
-    finishedAt: new Date()
-  } }, { upsert: true });
+  await pool.query(
+    `INSERT INTO jumanji_history (id, room_code, winner_id, players) VALUES (gen_random_uuid(), $1, $2, $3)
+     ON CONFLICT (room_code) DO NOTHING`,
+    [room.code, room.winnerId, JSON.stringify(room.players.map((p) => ({ tgId: p.tgId, name: p.name, heroId: p.heroId, position: p.position, score: p.score })))]
+  );
 }
 const safeRoom = room => ({
   code: room.code, hostId: room.hostId, status: room.status, players: room.players.map(p => ({
@@ -69,112 +79,158 @@ export function registerJumanjiHandlers(io) {
     const tgId = String(socket.data.tgId || '');
     if (!tgId) return;
     const playerName = String(socket.data.firstName || `O‘yinchi ${tgId.slice(-4)}`).slice(0,32);
+    const upCode = (v) => String(v || '').toUpperCase();
+    const touch = (room) => { const me = room.players.find(p => p.tgId === tgId); if (me) me.socketId = socket.id; };
+
     socket.on('jumanji:resume', async (payload={}, ack) => {
       try {
-        const room = await Room.findOne({ code:String(payload.code||'').toUpperCase(), status:{$in:['lobby','active']}, 'players.tgId':tgId });
-        if (!room) return fail(ack, 'Davom etayotgan xona topilmadi.');
-        await Room.updateOne({ _id:room._id, 'players.tgId':tgId }, { $set:{ 'players.$.socketId':socket.id } });
-        await socket.join(room.code);
-        const fresh = await Room.findById(room._id);
-        io.to(room.code).emit('jumanji:updated', safeRoom(fresh));
-        send(ack, {ok:true, room:safeRoom(fresh)});
+        const found = await mutateRoom(`code = $1 AND status IN ('lobby','active') AND players @> $2::jsonb`, [upCode(payload.code), holds(tgId)], touch);
+        if (!found) return fail(ack, 'Davom etayotgan xona topilmadi.');
+        await socket.join(found.room.code);
+        io.to(found.room.code).emit('jumanji:updated', safeRoom(found.room));
+        send(ack, {ok:true, room:safeRoom(found.room)});
       } catch(e) { console.error('[Jumanji] resume',e); fail(ack,'Qayta ulanish amalga oshmadi.'); }
     });
     socket.on('jumanji:history', async (payload={}, ack) => {
       try {
-        const history = await History.find({'players.tgId':tgId}).sort({finishedAt:-1}).limit(20).lean();
+        const { rows } = await pool.query(
+          'SELECT * FROM jumanji_history WHERE players @> $1::jsonb ORDER BY finished_at DESC LIMIT 20', [holds(tgId)]);
+        const history = rows.map(r => ({ _id: r.id, roomCode: r.room_code, winnerId: r.winner_id, players: r.players, finishedAt: r.finished_at }));
         send(ack,{ok:true,history});
       } catch(e) { console.error('[Jumanji] history',e); fail(ack,'O‘yin tarixini yuklab bo‘lmadi.'); }
     });
     socket.on('jumanji:create', async (payload={}, ack) => {
       try {
-        if (await Room.findOne({ 'players.tgId':tgId, status:{ $in:['lobby','active'] } })) return fail(ack,'Siz allaqachon Jumanji xonasidasiz.');
+        if (await findRoom(`players @> $1::jsonb AND status IN ('lobby','active')`, [holds(tgId)])) return fail(ack,'Siz allaqachon Jumanji xonasidasiz.');
         let room;
-        for(let i=0;i<5;i++){ try { room=await Room.create({code:code(),hostId:tgId,players:[{tgId,name:playerName,socketId:socket.id}]}); break; } catch(e){if(e.code!==11000||i===4) throw e;} }
+        for(let i=0;i<5;i++){
+          try {
+            const { rows } = await pool.query(
+              `INSERT INTO jumanji_rooms (id, code, host_id, players) VALUES (gen_random_uuid(), $1, $2, $3) RETURNING *`,
+              [code(), tgId, JSON.stringify([normPlayer({tgId,name:playerName,socketId:socket.id})])]);
+            room = rowToRoom(rows[0]); break;
+          } catch(e){ if(!isUniqueViolation(e)||i===4) throw e; }
+        }
         await socket.join(room.code); send(ack,{ok:true,room:safeRoom(room)});
       } catch(e){ console.error('[Jumanji] create',e); fail(ack,'Xona yaratilmadi.'); }
     });
     socket.on('jumanji:join', async (payload={},ack)=>{
       try{
-        const room=await Room.findOneAndUpdate({code:String(payload.code||'').toUpperCase(),status:'lobby', 'players.tgId':{$ne:tgId},$expr:{$lt:[{$size:'$players'},MAX_PLAYERS]}},{$push:{players:{tgId,name:playerName,socketId:socket.id}}},{new:true});
-        if(!room){const existing=await Room.findOne({code:String(payload.code||'').toUpperCase(),'players.tgId':tgId,status:{$in:['lobby','active']}});if(existing){await socket.join(existing.code);await Room.updateOne({_id:existing._id,'players.tgId':tgId},{$set:{'players.$.socketId':socket.id}});const fresh=await Room.findById(existing._id);return send(ack,{ok:true,room:safeRoom(fresh)});}return fail(ack,'Xona topilmadi yoki to‘lgan.');}
+        const c = upCode(payload.code);
+        const joined = await mutateRoom(`code = $1 AND status = 'lobby'`, [c], (r) => {
+          if (r.players.some(p => p.tgId === tgId) || r.players.length >= MAX_PLAYERS) return { fail: 'full' };
+          r.players.push(normPlayer({tgId,name:playerName,socketId:socket.id}));
+        });
+        if(!joined || joined.error){
+          const existing = await mutateRoom(`code = $1 AND status IN ('lobby','active') AND players @> $2::jsonb`, [c, holds(tgId)], touch);
+          if(existing && existing.room){ await socket.join(existing.room.code); return send(ack,{ok:true,room:safeRoom(existing.room)}); }
+          return fail(ack,'Xona topilmadi yoki to‘lgan.');
+        }
+        const room = joined.room;
         await socket.join(room.code);io.to(room.code).emit('jumanji:updated',safeRoom(room));send(ack,{ok:true,room:safeRoom(room)});
       }catch(e){console.error('[Jumanji] join',e);fail(ack,'Xonaga qo‘shilish amalga oshmadi.');}
     });
     socket.on('jumanji:choose_hero',async(payload={},ack)=>{
-      const room=await Room.findOneAndUpdate({code:payload.code,status:'lobby','players.tgId':tgId},{$set:{'players.$.heroId':HEROES.some(h=>h.id===payload.heroId)?payload.heroId:'scout','players.$.socketId':socket.id}},{new:true});
-      if(!room)return fail(ack,'Qahramonni tanlab bo‘lmadi.');
-      io.to(room.code).emit('jumanji:updated',safeRoom(room));send(ack,{ok:true,room:safeRoom(room)});
+      try{
+        const res = await mutateRoom(`code = $1 AND status = 'lobby' AND players @> $2::jsonb`, [payload.code, holds(tgId)], (r) => {
+          const me = r.players.find(p => p.tgId === tgId);
+          me.heroId = HEROES.some(h=>h.id===payload.heroId)?payload.heroId:'scout';
+          me.socketId = socket.id;
+        });
+        if(!res)return fail(ack,'Qahramonni tanlab bo‘lmadi.');
+        io.to(res.room.code).emit('jumanji:updated',safeRoom(res.room));send(ack,{ok:true,room:safeRoom(res.room)});
+      }catch(e){console.error('[Jumanji] choose_hero',e);fail(ack,'Qahramonni tanlab bo‘lmadi.');}
     });
     socket.on('jumanji:start',async(payload={},ack)=>{
-      const room=await Room.findOne({code:payload.code,status:'lobby'});
-      if(!room||room.hostId!==tgId)return fail(ack,'O‘yinni faqat xona egasi boshlaydi.');
-      if(room.players.length<MIN_PLAYERS)return fail(ack,'Kamida 2 o‘yinchi kerak.');
-      room.status='active';room.turnIndex=0;await room.save();io.to(room.code).emit('jumanji:updated',safeRoom(room));send(ack,{ok:true,room:safeRoom(room)});
+      try{
+        const res = await mutateRoom(`code = $1 AND status = 'lobby'`, [payload.code], (r) => {
+          if(r.hostId!==tgId) return { fail: 'O‘yinni faqat xona egasi boshlaydi.' };
+          if(r.players.length<MIN_PLAYERS) return { fail: 'Kamida 2 o‘yinchi kerak.' };
+          r.status='active'; r.turnIndex=0;
+        });
+        if(!res) return fail(ack,'O‘yinni faqat xona egasi boshlaydi.');
+        if(res.error) return fail(ack,res.error);
+        io.to(res.room.code).emit('jumanji:updated',safeRoom(res.room));send(ack,{ok:true,room:safeRoom(res.room)});
+      }catch(e){console.error('[Jumanji] start',e);fail(ack,'O‘yinni boshlab bo‘lmadi.');}
     });
     socket.on('jumanji:roll',async(payload={},ack)=>{
       try{
-        const room=await Room.findOne({code:payload.code,status:'active'});
-        if(!room)return fail(ack,'Faol o‘yin topilmadi.');
-        const player=room.players[room.turnIndex];
-        if(player?.tgId!==tgId)return fail(ack,'Hozir sizning navbatingiz emas.');
-        if(room.currentEvent)return fail(ack,'Avval joriy topshiriqni yakunlang.');
-        const roll=crypto.randomInt(1,7);const hero=HEROES.find(h=>h.id===player.heroId);
-        const event=EVENTS[crypto.randomInt(0,EVENTS.length)];
-        const steps=roll+(hero?.id==='scout'?1:0);
-        player.position=Math.min(30,player.position+steps);room.lastRoll=roll;
-        room.currentEvent={...event,playerId:tgId,createdAt:new Date().toISOString()};
-        if(event.type==='reward'){player.score+=event.success+(hero?.id==='explorer'?1:0);room.currentEvent=null;room.turnIndex=(room.turnIndex+1)%room.players.length;}
-        if(player.position>=30){room.status='finished';room.winnerId=tgId;}
-        await room.save();await persistResult(room);io.to(room.code).emit('jumanji:updated',safeRoom(room));send(ack,{ok:true,room:safeRoom(room)});
+        const res = await mutateRoom(`code = $1 AND status = 'active'`, [payload.code], (room) => {
+          const player=room.players[room.turnIndex];
+          if(player?.tgId!==tgId)return { fail: 'Hozir sizning navbatingiz emas.' };
+          if(room.currentEvent)return { fail: 'Avval joriy topshiriqni yakunlang.' };
+          const roll=crypto.randomInt(1,7);const hero=HEROES.find(h=>h.id===player.heroId);
+          const event=EVENTS[crypto.randomInt(0,EVENTS.length)];
+          const steps=roll+(hero?.id==='scout'?1:0);
+          player.position=Math.min(30,player.position+steps);room.lastRoll=roll;
+          room.currentEvent={...event,playerId:tgId,createdAt:new Date().toISOString()};
+          if(event.type==='reward'){player.score+=event.success+(hero?.id==='explorer'?1:0);room.currentEvent=null;room.turnIndex=(room.turnIndex+1)%room.players.length;}
+          if(player.position>=30){room.status='finished';room.winnerId=tgId;}
+        });
+        if(!res)return fail(ack,'Faol o‘yin topilmadi.');
+        if(res.error)return fail(ack,res.error);
+        await persistResult(res.room);io.to(res.room.code).emit('jumanji:updated',safeRoom(res.room));send(ack,{ok:true,room:safeRoom(res.room)});
       }catch(e){console.error('[Jumanji] roll',e);fail(ack,'Kubik tashlashda xato.');}
     });
     socket.on('jumanji:vote',async(payload={},ack)=>{
       try{
-        const room=await Room.findOne({code:payload.code,status:'active'});
-        if(!room||room.currentEvent?.type!=='team')return fail(ack,'Jamoaviy ovoz berish mavjud emas.');
-        if(!room.players.some(p=>p.tgId===tgId))return fail(ack,'Siz bu xonada emassiz.');
-        const option=Number(payload.option);
-        if(!Number.isInteger(option)||option<0||option>=room.currentEvent.options.length)return fail(ack,'Variant noto‘g‘ri.');
-        const votes=Array.isArray(room.currentEvent.votes)?room.currentEvent.votes:[];
-        if(votes.some(v=>v.tgId===tgId))return fail(ack,'Siz allaqachon ovoz bergansiz.');
-        votes.push({tgId,option});room.currentEvent.votes=votes;room.markModified('currentEvent');
-        const allVoted=room.players.every(p=>votes.some(v=>v.tgId===p.tgId));
-        if(allVoted){
-          const counts=room.currentEvent.options.map((_,i)=>votes.filter(v=>v.option===i).length);
-          const high=Math.max(...counts);
-          const tied=counts.map((n,i)=>n===high?i:-1).filter(i=>i>=0);
-          const chosen=tied[crypto.randomInt(0,tied.length)];
-          const active=room.players.find(p=>p.tgId===room.currentEvent.playerId);
-          if(active)active.score+=room.currentEvent.success||1;
-          room.currentEvent=null;room.turnIndex=(room.turnIndex+1)%room.players.length;
-        }
-        await room.save();io.to(room.code).emit('jumanji:updated',safeRoom(room));
-        send(ack,{ok:true,room:safeRoom(room),resolved:allVoted});
+        const res = await mutateRoom(`code = $1 AND status = 'active'`, [payload.code], (room) => {
+          if(room.currentEvent?.type!=='team')return { fail: 'Jamoaviy ovoz berish mavjud emas.' };
+          if(!room.players.some(p=>p.tgId===tgId))return { fail: 'Siz bu xonada emassiz.' };
+          const option=Number(payload.option);
+          if(!Number.isInteger(option)||option<0||option>=room.currentEvent.options.length)return { fail: 'Variant noto‘g‘ri.' };
+          const votes=Array.isArray(room.currentEvent.votes)?room.currentEvent.votes:[];
+          if(votes.some(v=>v.tgId===tgId))return { fail: 'Siz allaqachon ovoz bergansiz.' };
+          votes.push({tgId,option});room.currentEvent.votes=votes;
+          const allVoted=room.players.every(p=>votes.some(v=>v.tgId===p.tgId));
+          if(allVoted){
+            const active=room.players.find(p=>p.tgId===room.currentEvent.playerId);
+            if(active)active.score+=room.currentEvent.success||1;
+            room.currentEvent=null;room.turnIndex=(room.turnIndex+1)%room.players.length;
+          }
+          return { resolved: allVoted };
+        });
+        if(!res)return fail(ack,'Jamoaviy ovoz berish mavjud emas.');
+        if(res.error)return fail(ack,res.error);
+        io.to(res.room.code).emit('jumanji:updated',safeRoom(res.room));
+        send(ack,{ok:true,room:safeRoom(res.room),resolved:res.out.resolved});
       }catch(e){console.error('[Jumanji] vote',e);fail(ack,'Ovoz saqlanmadi.');}
     });
     socket.on('jumanji:answer',async(payload={},ack)=>{
       try{
-        const room=await Room.findOne({code:payload.code,status:'active'});
-        if(!room||!room.currentEvent||room.currentEvent.type==='team'||room.currentEvent.playerId!==tgId)return fail(ack,'Topshiriq sizga tegishli emas.');
-        const event=room.currentEvent;const player=room.players[room.turnIndex];
-        if(!player||player.tgId!==tgId)return fail(ack,'Hozir sizning navbatingiz emas.');
-        const correct=Number(payload.answer)===event.answer;
-        if(correct){player.score+=event.success||1;if(player.heroId==='scholar'&&!player.abilityUsed){player.score+=1;player.abilityUsed=true;}}
-        else if(player.heroId==='guardian'&&!player.abilityUsed){player.abilityUsed=true;}
-        else player.position=Math.max(0,player.position-1);
-        room.currentEvent=null;room.turnIndex=(room.turnIndex+1)%room.players.length;
-        if(player.position>=30){room.status='finished';room.winnerId=tgId;}
-        await room.save();await persistResult(room);io.to(room.code).emit('jumanji:updated',safeRoom(room));send(ack,{ok:true,room:safeRoom(room),correct});
+        const res = await mutateRoom(`code = $1 AND status = 'active'`, [payload.code], (room) => {
+          if(!room.currentEvent||room.currentEvent.type==='team'||room.currentEvent.playerId!==tgId)return { fail: 'Topshiriq sizga tegishli emas.' };
+          const event=room.currentEvent;const player=room.players[room.turnIndex];
+          if(!player||player.tgId!==tgId)return { fail: 'Hozir sizning navbatingiz emas.' };
+          const correct=Number(payload.answer)===event.answer;
+          if(correct){player.score+=event.success||1;if(player.heroId==='scholar'&&!player.abilityUsed){player.score+=1;player.abilityUsed=true;}}
+          else if(player.heroId==='guardian'&&!player.abilityUsed){player.abilityUsed=true;}
+          else player.position=Math.max(0,player.position-1);
+          room.currentEvent=null;room.turnIndex=(room.turnIndex+1)%room.players.length;
+          if(player.position>=30){room.status='finished';room.winnerId=tgId;}
+          return { correct };
+        });
+        if(!res)return fail(ack,'Topshiriq sizga tegishli emas.');
+        if(res.error)return fail(ack,res.error);
+        await persistResult(res.room);io.to(res.room.code).emit('jumanji:updated',safeRoom(res.room));send(ack,{ok:true,room:safeRoom(res.room),correct:res.out.correct});
       }catch(e){console.error('[Jumanji] answer',e);fail(ack,'Javobni saqlab bo‘lmadi.');}
     });
     socket.on('jumanji:leave',async(payload={},ack)=>{
-      const room=await Room.findOne({code:payload.code,'players.tgId':tgId,status:'lobby'});
-      if(!room)return send(ack,{ok:true});
-      room.players=room.players.filter(p=>p.tgId!==tgId);
-      if(!room.players.length)await Room.deleteOne({_id:room._id});
-      else{if(room.hostId===tgId)room.hostId=room.players[0].tgId;await room.save();io.to(room.code).emit('jumanji:updated',safeRoom(room));}
-      socket.leave(room.code);send(ack,{ok:true});
+      try{
+        const left = await tx(async (client) => {
+          const { rows } = await client.query(`SELECT * FROM jumanji_rooms WHERE code = $1 AND status = 'lobby' AND players @> $2::jsonb LIMIT 1 FOR UPDATE`, [payload.code, holds(tgId)]);
+          if(!rows[0]) return null;
+          const room = rowToRoom(rows[0]);
+          room.players = room.players.filter(p=>p.tgId!==tgId);
+          if(!room.players.length){ await client.query('DELETE FROM jumanji_rooms WHERE id = $1', [room._id]); return { room, deleted: true }; }
+          if(room.hostId===tgId) room.hostId=room.players[0].tgId;
+          await saveRoom(client, room);
+          return { room, deleted: false };
+        });
+        if(!left)return send(ack,{ok:true});
+        if(!left.deleted) io.to(left.room.code).emit('jumanji:updated',safeRoom(left.room));
+        socket.leave(left.room.code);send(ack,{ok:true});
+      }catch(e){console.error('[Jumanji] leave',e);fail(ack,'Xonadan chiqib bo‘lmadi.');}
     });
   });
 }

@@ -1,7 +1,7 @@
 // ============================================================
 // SERVER.JS - TO'LIQ BACKEND (EKONOMIKA TIZIMI BILAN)
 // TUZATILGAN VERSIYA - barcha aniqlangan muammolar hal qilingan:
-//  1. Escrow endi MongoDB'da persistent (server qulasa ham tanga yo'qolmaydi)
+//  1. Escrow endi PostgreSQL'da persistent (server qulasa ham tanga yo'qolmaydi)
 //  2. CORS production'da ALLOWED_ORIGIN'ni majburiy qiladi
 //  3. ADMIN_TOKEN uchun xavfli default yo'q - o'rnatilmasa server ishga tushmaydi
 //  4. onlineUsers'da eski/yetim socketlar tozalanadi
@@ -17,7 +17,7 @@
 import express from 'express';
 import http from 'http';
 import { Server } from 'socket.io';
-import mongoose from 'mongoose';
+import { pool, tx, initDb, dbHealthy, isUniqueViolation, isUuid, User, Identity, Order, Transaction, Room } from './db.js';
 import cors from 'cors';
 import dotenv from 'dotenv';
 import crypto from 'crypto';
@@ -37,7 +37,7 @@ const server = http.createServer(app);
 const {
   PORT = 10000,
   NODE_ENV = 'development',
-  MONGODB_URI,
+  DATABASE_URL,
   ADMIN_TOKEN,                  // MAJBURIY - default yo'q (xavfsizlik uchun)
   TELEGRAM_BOT_TOKEN: RAW_BOT_TOKEN,  // Bot tokeni - initData tekshiruvi uchun MAJBURIY
   ALLOWED_ORIGIN = '',
@@ -62,8 +62,8 @@ const IS_PRODUCTION = NODE_ENV === 'production';
 // ======================
 const startupErrors = [];
 
-if (!MONGODB_URI) {
-  startupErrors.push('MONGODB_URI o\'rnatilmagan.');
+if (!DATABASE_URL) {
+  startupErrors.push('DATABASE_URL (PostgreSQL ulanish manzili) o\'rnatilmagan.');
 }
 // Token Telegram'da haqiqatan amal qiladimi? (token o'zi logga yozilmaydi)
 if (TELEGRAM_BOT_TOKEN) {
@@ -172,140 +172,7 @@ registerImposterHandlers(io);
 registerJumanjiHandlers(io);
 
 // ======================
-// MONGODB CONNECTION
-// ======================
-mongoose.connect(process.env.MONGODB_URI, {
-  family: 4,
-  serverSelectionTimeoutMS: 5000,
-})
-  .then(() => console.log('✅ MongoDB connected'))
-  .catch((err) => console.error('❌ MongoDB error:', err.message));
-
-
-
-// ======================
-// USER SCHEMA
-// ======================
-const UserSchema = new mongoose.Schema({
-  tgId: { type: String, required: true, unique: true },
-  username: { type: String, default: '' },
-  firstName: { type: String, required: true },
-  lastName: { type: String, default: '' },
-  photoUrl: { type: String, default: '' },
-  languageCode: { type: String, default: 'uz' },
-  isPremium: { type: Boolean, default: false },
-
-  coins: { type: Number, default: 0 },
-  rating: { type: Number, default: 100 },
-  level: { type: Number, default: 1 },
-  xp: { type: Number, default: 0 },
-  xpToNextLevel: { type: Number, default: 100 },
-
-  totalGames: { type: Number, default: 0 },
-  wins: { type: Number, default: 0 },
-  losses: { type: Number, default: 0 },
-  draws: { type: Number, default: 0 },
-  winStreak: { type: Number, default: 0 },
-  maxWinStreak: { type: Number, default: 0 },
-
-  // Bot o'yini (server hisoblaydi)
-  botStreak: { type: Number, default: 0 },
-  botDay: { type: String, default: '' },
-  botEarned: { type: Number, default: 0 },
-
-  refParent: { type: String, default: null },
-  refCount: { type: Number, default: 0 },
-  refBonus: { type: Number, default: 0 },
-  isRefRewarded: { type: Boolean, default: false },
-
-  isOnline: { type: Boolean, default: false },
-  lastLogin: { type: Date, default: Date.now },
-  createdAt: { type: Date, default: Date.now }
-});
-
-const User = mongoose.model('User', UserSchema);
-
-// ======================
-// IDENTITY SCHEMA (Google/Apple akkauntlari -> User.tgId ("app_..." ko'rinishida))
-// ======================
-const IdentitySchema = new mongoose.Schema({
-  provider: { type: String, enum: ['google', 'apple'], required: true },
-  subject: { type: String, required: true },   // provayderdagi doimiy foydalanuvchi ID (sub)
-  email: { type: String, default: '' },
-  tgId: { type: String, required: true, index: true },
-  createdAt: { type: Date, default: Date.now }
-});
-IdentitySchema.index({ provider: 1, subject: 1 }, { unique: true });
-const Identity = mongoose.model('Identity', IdentitySchema);
-
-// ======================
-// ORDER SCHEMA (Click orqali tanga sotib olish buyurtmalari)
-// ======================
-const OrderSchema = new mongoose.Schema({
-  tgId: { type: String, required: true, index: true },
-  packageId: { type: String, required: true },
-  coins: { type: Number, required: true },
-  amount: { type: Number, required: true },    // so'mda
-  status: { type: String, enum: ['created', 'prepared', 'paid', 'cancelled'], default: 'created' },
-  clickTransId: { type: String, default: '' },
-  createdAt: { type: Date, default: Date.now },
-  paidAt: { type: Date, default: null }
-});
-const Order = mongoose.model('Order', OrderSchema);
-
-// ======================
-// TRANSACTION SCHEMA (HAMYON TARIXI / LEDGER)
-// ======================
-const TransactionSchema = new mongoose.Schema({
-  tgId: { type: String, required: true, index: true },
-  type: {
-    type: String,
-    required: true,
-    enum: [
-      'signup_bonus',
-      'referral_bonus',
-      'game_stake_hold',
-      'game_stake_refund',
-      'game_win',
-      'game_lose',
-      'game_draw_refund',
-      'purchase',
-      'bot_game',
-      'admin_adjust'
-    ]
-  },
-  amount: { type: Number, required: true },
-  balanceAfter: { type: Number, required: true },
-  description: { type: String, default: '' },
-  metadata: { type: mongoose.Schema.Types.Mixed, default: {} },
-  createdAt: { type: Date, default: Date.now }
-});
-
-const Transaction = mongoose.model('Transaction', TransactionSchema);
-
-// ======================
-// ROOM SCHEMA
-// ======================
-const RoomSchema = new mongoose.Schema({
-  roomId: { type: String, required: true, unique: true },
-  status: { type: String, enum: ['active', 'completed', 'refunded'], default: 'active', index: true },
-  stake: { type: Number, required: true },
-  players: [{
-    tgId: String,
-    name: String,
-    username: String,
-    rating: Number,
-    level: Number,
-    photoUrl: String
-  }],
-  createdAt: { type: Date, default: Date.now },
-  completedAt: { type: Date, default: null }
-});
-
-const Room = mongoose.model('Room', RoomSchema);
-
-// ======================
-// GAME STATE (faqat vaqtinchalik/runtime holat - manba MongoDB)
+// GAME STATE (faqat vaqtinchalik/runtime holat - manba PostgreSQL)
 // ======================
 let searchQueue = [];
 // activeRooms[roomId] = {
@@ -338,52 +205,29 @@ const COIN_PACKAGES = [
 async function applyCoinTransaction(tgId, amount, type, description = '', metadata = {}, opts = {}) {
   const { requireSufficient = false } = opts;
 
-  const run = async (session) => {
-    const user = await User.findOne({ tgId }).session(session || null);
-    if (!user) throw new Error('Foydalanuvchi topilmadi: ' + tgId);
+  // Bitta Postgres tranzaksiyasi: foydalanuvchi qatori qulflanadi (FOR UPDATE),
+  // shuning uchun parallel o'zgarishlar tangani yo'qotmaydi yoki ikki marta bermaydi.
+  return tx(async (client) => {
+    const { rows } = await client.query('SELECT * FROM users WHERE tg_id = $1 FOR UPDATE', [tgId]);
+    if (!rows[0]) throw new Error('Foydalanuvchi topilmadi: ' + tgId);
+    const current = rows[0].coins;
 
-    if (requireSufficient && amount < 0 && user.coins + amount < 0) {
+    if (requireSufficient && amount < 0 && current + amount < 0) {
       const err = new Error('COINS_INSUFFICIENT');
       err.code = 'COINS_INSUFFICIENT';
       throw err;
     }
 
-    const newBalance = Math.max(0, user.coins + amount);
-    const actualChange = newBalance - user.coins;
-    user.coins = newBalance;
-    await user.save({ session: session || undefined });
-
-    await Transaction.create([{
-      tgId, type, amount: actualChange, balanceAfter: newBalance, description, metadata
-    }], { session: session || undefined });
-
-    return user;
-  };
-
-  let session = null;
-  try {
-    session = await mongoose.startSession();
-  } catch {
-    session = null;
-  }
-
-  if (!session) {
-    return run(null);
-  }
-
-  try {
-    let result;
-    await session.withTransaction(async () => {
-      result = await run(session);
-    });
-    return result;
-  } catch (err) {
-    if (err.code === 'COINS_INSUFFICIENT') throw err;
-    console.warn('⚠️ Tranzaksiyasiz rejimga o\'tildi:', err.message);
-    return run(null);
-  } finally {
-    session.endSession();
-  }
+    const newBalance = Math.max(0, current + amount);
+    const actualChange = newBalance - current;
+    const upd = await client.query('UPDATE users SET coins = $1 WHERE id = $2 RETURNING *', [newBalance, rows[0].id]);
+    await client.query(
+      `INSERT INTO transactions (id, tg_id, type, amount, balance_after, description, metadata)
+       VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6)`,
+      [tgId, type, actualChange, newBalance, description, JSON.stringify(metadata || {})]
+    );
+    return User.fromRow(upd.rows[0]);
+  });
 }
 
 // ============================================================
@@ -609,12 +453,12 @@ function requireSelf(req, res, next) {
 // ======================
 
 
-app.get('/api/health', (req, res) => {
+app.get('/api/health', async (req, res) => {
   res.json({
     status: 'ok',
     timestamp: new Date(),
     uptime: process.uptime(),
-    mongo: mongoose.connection.readyState === 1 ? 'connected' : 'disconnected'
+    db: (await dbHealthy()) ? 'connected' : 'disconnected'
   });
 });
 
@@ -663,11 +507,12 @@ async function applyBotDelta(user, delta, newStreak, type, description, metadata
     if (delta > room) { delta = room; capReached = true; }
     earned += delta;
   }
-  const after = await User.findOneAndUpdate(
-    { tgId: user.tgId },
-    [{ $set: { coins: { $max: [0, { $add: ['$coins', delta] }] }, botStreak: newStreak, botDay: day, botEarned: earned } }],
-    { new: true }
+  const { rows } = await pool.query(
+    `UPDATE users SET coins = GREATEST(0, coins + $2), bot_streak = $3, bot_day = $4, bot_earned = $5
+     WHERE tg_id = $1 RETURNING *`,
+    [user.tgId, delta, newStreak, day, earned]
   );
+  const after = User.fromRow(rows[0]);
   const change = after.coins - user.coins;
   if (change !== 0) {
     await Transaction.create({ tgId: user.tgId, type, amount: change, balanceAfter: after.coins, description, metadata });
@@ -749,23 +594,19 @@ app.get('/api/admin/users', requireAdmin, async (req, res) => {
     const search = (req.query.search || '').trim();
     const skip = (page - 1) * limit;
 
-    const query = {};
-    if (search) {
-      query.$or = [
-        { tgId: { $regex: search, $options: 'i' } },
-        { username: { $regex: search, $options: 'i' } },
-        { firstName: { $regex: search, $options: 'i' } }
-      ];
-    }
+    const like = `%${search.replace(/[\\%_]/g, '\\$&')}%`;
+    const whereSql = search ? 'WHERE tg_id ILIKE $1 OR username ILIKE $1 OR first_name ILIKE $1' : '';
+    const whereVals = search ? [like] : [];
 
-    const [users, total] = await Promise.all([
-      User.find(query)
-        .sort({ lastLogin: -1 })
-        .skip(skip)
-        .limit(limit)
-        .select('-__v'),
-      User.countDocuments(query)
+    const [usersRes, totalRes] = await Promise.all([
+      pool.query(
+        `SELECT * FROM users ${whereSql} ORDER BY last_login DESC LIMIT $${whereVals.length + 1} OFFSET $${whereVals.length + 2}`,
+        [...whereVals, limit, skip]
+      ),
+      pool.query(`SELECT count(*)::int AS n FROM users ${whereSql}`, whereVals)
     ]);
+    const users = usersRes.rows.map((r) => User.fromRow(r));
+    const total = totalRes.rows[0].n;
 
     res.json({
       success: true,
@@ -798,7 +639,7 @@ app.get('/api/admin/user/:tgId', requireAdmin, async (req, res) => {
   }
 });
 
-// Faol xonalar (runtime + MongoDB)
+// Faol xonalar (runtime + PostgreSQL)
 app.get('/api/admin/rooms', requireAdmin, async (req, res) => {
   try {
     const dbRooms = await Room.find({ status: 'active' }).sort({ createdAt: -1 });
@@ -1022,7 +863,7 @@ function socialLoginHandler(provider) {
         try {
           await Identity.create({ provider, subject, email: String(claims.email || ''), tgId });
         } catch (e) {
-          if (e?.code === 11000) { // parallel so'rov yaratib bo'ldi
+          if (isUniqueViolation(e)) { // parallel so'rov yaratib bo'ldi
             identity = await Identity.findOne({ provider, subject });
             tgId = identity.tgId;
           } else throw e;
@@ -1274,23 +1115,21 @@ app.post('/api/admin/update-coins', requireAdmin, async (req, res) => {
 // 5. ADMIN - ekonomika statistikasi
 app.get('/api/admin/economy-stats', requireAdmin, async (req, res) => {
   try {
-    const totalCoinsAgg = await User.aggregate([
-      { $group: { _id: null, total: { $sum: '$coins' } } }
-    ]);
-    const totalCoins = totalCoinsAgg[0]?.total || 0;
+    const totalCoins = Number((await pool.query('SELECT COALESCE(SUM(coins), 0) AS total FROM users')).rows[0].total);
     const totalUsers = await User.countDocuments();
     const totalTransactions = await Transaction.countDocuments();
 
-    const byType = await Transaction.aggregate([
-      { $group: { _id: '$type', totalAmount: { $sum: '$amount' }, count: { $sum: 1 } } },
-      { $sort: { totalAmount: -1 } }
-    ]);
+    const byType = (await pool.query(
+      `SELECT type AS "_id", COALESCE(SUM(amount), 0)::bigint AS "totalAmount", count(*)::int AS count
+       FROM transactions GROUP BY type ORDER BY SUM(amount) DESC`
+    )).rows.map((r) => ({ ...r, totalAmount: Number(r.totalAmount) }));
 
-    const activeRoomsAgg = await Room.aggregate([
-      { $match: { status: 'active' } },
-      { $group: { _id: null, count: { $sum: 1 }, frozenCoins: { $sum: { $multiply: ['$stake', { $size: '$players' }] } } } }
-    ]);
-    const activeRoomsStats = activeRoomsAgg[0] || { count: 0, frozenCoins: 0 };
+    const activeRoomsRow = (await pool.query(
+      `SELECT count(*)::int AS count,
+              COALESCE(SUM(stake * jsonb_array_length(players)), 0)::bigint AS "frozenCoins"
+       FROM rooms WHERE status = 'active'`
+    )).rows[0];
+    const activeRoomsStats = { count: activeRoomsRow.count, frozenCoins: Number(activeRoomsRow.frozenCoins) };
 
     res.json({
       success: true,
@@ -1407,7 +1246,7 @@ app.post('/api/shop/click/create', requireTelegramAuth, async (req, res) => {
 // Buyurtma holati (mijoz to'lovdan qaytgach tekshiradi)
 app.get('/api/shop/order/:id', requireTelegramAuth, async (req, res) => {
   try {
-    if (!mongoose.isValidObjectId(req.params.id)) return res.status(404).json({ success: false });
+    if (!isUuid(req.params.id)) return res.status(404).json({ success: false });
     const order = await Order.findOne({ _id: req.params.id, tgId: String(req.telegramUser.id) });
     if (!order) return res.status(404).json({ success: false });
     res.json({ success: true, status: order.status, coins: order.coins });
@@ -1443,7 +1282,7 @@ async function clickHandler(req, res, isComplete) {
     if (String(b.action) !== (isComplete ? '1' : '0')) {
       return clickReply(res, base, -3, 'Action not found');
     }
-    if (!mongoose.isValidObjectId(b.merchant_trans_id)) {
+    if (!isUuid(b.merchant_trans_id)) {
       return clickReply(res, base, -5, 'Order not found');
     }
 
@@ -1569,7 +1408,7 @@ io.on('connection', (socket) => {
 
   // ============================================================
   // FIND MATCH - stavka xona ochilganda darhol "ushlab turiladi" (escrow)
-  // va MongoDB'da Room hujjati yaratiladi.
+  // va PostgreSQL'da Room yozuvi yaratiladi.
   // ============================================================
   socket.on('find_match', async ({ player = {}, stake = 10 } = {}) => {
     try {
@@ -2146,6 +1985,15 @@ process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 // ============================================================
 // START SERVER
 // ============================================================
+try {
+  await initDb();
+  console.log('✅ PostgreSQL connected, sxema tayyor');
+} catch (err) {
+  console.error('❌ PostgreSQL xatosi:', err.message);
+  process.exit(1);
+}
+await recoverStaleRooms();
+
 server.listen(PORT, () => {
   console.log(`🚀 Server running on port ${PORT} (${NODE_ENV})`);
 });
