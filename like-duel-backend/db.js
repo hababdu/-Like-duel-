@@ -30,6 +30,14 @@ export const pool = new pg.Pool({
 });
 pool.on('error', (err) => console.error('❌ Postgres pool xatosi:', err.message));
 
+// Barcha jadvallar alohida sxemada (default: likeduel) - bazani boshqa loyiha bilan
+// bo'lishganda ham jadval nomlari to'qnashmaydi.
+export const DB_SCHEMA = process.env.DB_SCHEMA || 'likeduel';
+if (!/^[a-z_][a-z0-9_]*$/.test(DB_SCHEMA)) throw new Error('DB_SCHEMA noto\'g\'ri nom: ' + DB_SCHEMA);
+pool.on('connect', (client) => {
+  client.query(`SET search_path TO ${DB_SCHEMA}, public`).catch((e) => console.error('❌ search_path:', e.message));
+});
+
 export const query = (text, params) => pool.query(text, params);
 
 // Tranzaksiya: fn(client) muvaffaqiyatli tugasa COMMIT, xato bo'lsa ROLLBACK
@@ -187,6 +195,7 @@ export function initDb() {
   if (!initPromise) {
     initPromise = (async () => {
       if (!DATABASE_URL) throw new Error('DATABASE_URL o\'rnatilmagan');
+      await pool.query(`CREATE SCHEMA IF NOT EXISTS ${DB_SCHEMA}`);
       await pool.query(SCHEMA);
     })();
     initPromise.catch(() => { initPromise = null; });
