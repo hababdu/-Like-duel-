@@ -1,0 +1,11 @@
+{
+  "name": "like-duel-root",
+  "private": true,
+  "type": "module",
+  "description": "Render uchun: backend like-duel-backend/ papkasida, bu fayllar uni ildizdan ishga tushiradi",
+  "scripts": {
+    "postinstall": "npm install --prefix like-duel-backend --omit=dev",
+    "start": "node server.js"
+  },
+  "engines": { "node": ">=18" }
+}
