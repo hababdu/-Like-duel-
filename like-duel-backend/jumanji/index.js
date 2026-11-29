@@ -3,6 +3,7 @@ import crypto from 'crypto';
 
 const MIN_PLAYERS = 2;
 const MAX_PLAYERS = 8;
+const ROOM_SIZES = [2, 3, 4, 5, 6, 7, 8];
 const HEROES = [
   { id: 'scout', name: 'Izquvar', ability: 'Bir yurishda +1 qadam olish imkoniyati' },
   { id: 'scholar', name: 'Donishmand', ability: 'Jumboq uchun bitta qo‘shimcha urinish' },
@@ -19,11 +20,11 @@ const EVENTS = [
 
 // Jadvallar: jumanji_rooms (players/current_event - jsonb), jumanji_history
 const normPlayer = (p) => ({
-  tgId: p.tgId, name: p.name ?? 'O‘yinchi', heroId: p.heroId ?? 'scout', position: p.position ?? 0,
-  score: p.score ?? 0, socketId: p.socketId ?? '', abilityUsed: p.abilityUsed ?? false
+  tgId: String(p.tgId), name: p.name ?? 'O‘yinchi', heroId: p.heroId ?? 'scout', position: p.position ?? 0,
+  score: p.score ?? 0, socketId: p.socketId ?? '', abilityUsed: p.abilityUsed ?? false, isBot: p.isBot === true
 });
 const rowToRoom = (row) => row && ({
-  _id: row.id, code: row.code, hostId: row.host_id, status: row.status,
+  _id: row.id, code: row.code, hostId: row.host_id, status: row.status, maxPlayers: Number(row.max_players) || 8,
   players: (row.players || []).map(normPlayer), turnIndex: row.turn_index, lastRoll: row.last_roll,
   currentEvent: row.current_event, winnerId: row.winner_id, createdAt: row.created_at
 });
@@ -63,8 +64,8 @@ async function persistResult(room) {
   );
 }
 const safeRoom = room => ({
-  code: room.code, hostId: room.hostId, status: room.status, players: room.players.map(p => ({
-    tgId: p.tgId, name: p.name, heroId: p.heroId, position: p.position, score: p.score
+  code: room.code, hostId: room.hostId, status: room.status, maxPlayers: room.maxPlayers, players: room.players.map(p => ({
+    tgId: p.tgId, name: p.name, heroId: p.heroId, position: p.position, score: p.score, isBot: p.isBot === true
   })),
   turnIndex: room.turnIndex, lastRoll: room.lastRoll,
   currentEvent: room.currentEvent ? (({ answer, ...visibleEvent }) => visibleEvent)(room.currentEvent.toObject ? room.currentEvent.toObject() : room.currentEvent) : null,
@@ -74,13 +75,74 @@ const code = () => Array.from({length:6},()=> 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
 const send = (ack, data) => { if (typeof ack === 'function') ack(data); };
 const fail = (ack, message) => send(ack, { ok:false, error:{message} });
 
+async function runBotTurns(io, roomCode) {
+  for (let guard = 0; guard < 24; guard += 1) {
+    const result = await mutateRoom("code = $1 AND status = 'active'", [roomCode], (room) => {
+      const event = room.currentEvent;
+      if (event?.type === 'team') {
+        const votes = Array.isArray(event.votes) ? event.votes : [];
+        for (const bot of room.players.filter(p => p.isBot && !votes.some(v => v.tgId === p.tgId))) {
+          votes.push({ tgId: bot.tgId, option: crypto.randomInt(0, event.options.length) });
+        }
+        event.votes = votes;
+        const allVoted = room.players.every(p => votes.some(v => v.tgId === p.tgId));
+        if (allVoted) {
+          const active = room.players.find(p => p.tgId === event.playerId);
+          if (active) active.score += event.success || 1;
+          room.currentEvent = null;
+          room.turnIndex = (room.turnIndex + 1) % room.players.length;
+          return { progressed: true };
+        }
+        return { progressed: false };
+      }
+      const player = room.players[room.turnIndex];
+      if (!player?.isBot || event) return { progressed: false };
+      const roll = crypto.randomInt(1, 7);
+      const hero = HEROES.find(h => h.id === player.heroId);
+      player.position = Math.min(30, player.position + roll + (hero?.id === 'scout' ? 1 : 0));
+      room.lastRoll = roll;
+      if (player.position >= 30) {
+        room.status = 'finished'; room.winnerId = player.tgId;
+        return { progressed: true, finished: true };
+      }
+      const chosen = EVENTS[crypto.randomInt(0, EVENTS.length)];
+      if (chosen.type === 'reward') {
+        player.score += chosen.success + (hero?.id === 'explorer' ? 1 : 0);
+        room.currentEvent = null;
+        room.turnIndex = (room.turnIndex + 1) % room.players.length;
+        return { progressed: true };
+      }
+      if (chosen.type === 'team') {
+        room.currentEvent = { ...chosen, playerId: player.tgId, votes: [], createdAt: new Date().toISOString() };
+        return { progressed: true };
+      }
+      const correct = crypto.randomInt(0, 100) < 78;
+      if (correct) {
+        player.score += chosen.success || 1;
+        if (hero?.id === 'scholar' && !player.abilityUsed) { player.score += 1; player.abilityUsed = true; }
+      } else if (hero?.id === 'guardian' && !player.abilityUsed) {
+        player.abilityUsed = true;
+      } else {
+        player.position = Math.max(0, player.position - 1);
+      }
+      room.currentEvent = null;
+      room.turnIndex = (room.turnIndex + 1) % room.players.length;
+      return { progressed: true };
+    });
+    if (!result?.room) break;
+    await persistResult(result.room);
+    io.to(roomCode).emit('jumanji:updated', safeRoom(result.room));
+    if (!result.out?.progressed || result.out?.finished) break;
+  }
+}
+
 export function registerJumanjiHandlers(io) {
   io.on('connection', socket => {
     const tgId = String(socket.data.tgId || '');
     if (!tgId) return;
     const playerName = String(socket.data.firstName || `O‘yinchi ${tgId.slice(-4)}`).slice(0,32);
     const upCode = (v) => String(v || '').toUpperCase();
-    const touch = (room) => { const me = room.players.find(p => p.tgId === tgId); if (me) me.socketId = socket.id; };
+    const touch = (room) => { const me = room.players.find(p => p.tgId === tgId); if (me && !me.isBot) me.socketId = socket.id; };
 
     socket.on('jumanji:resume', async (payload={}, ack) => {
       try {
@@ -102,12 +164,14 @@ export function registerJumanjiHandlers(io) {
     socket.on('jumanji:create', async (payload={}, ack) => {
       try {
         if (await findRoom(`players @> $1::jsonb AND status IN ('lobby','active')`, [holds(tgId)])) return fail(ack,'Siz allaqachon Jumanji xonasidasiz.');
+        const maxPlayers = Number(payload.maxPlayers);
+        if (!ROOM_SIZES.includes(maxPlayers)) return fail(ack, 'Xona hajmini 2 dan 8 gacha tanlang.');
         let room;
         for(let i=0;i<5;i++){
           try {
             const { rows } = await pool.query(
-              `INSERT INTO jumanji_rooms (id, code, host_id, players) VALUES (gen_random_uuid(), $1, $2, $3) RETURNING *`,
-              [code(), tgId, JSON.stringify([normPlayer({tgId,name:playerName,socketId:socket.id})])]);
+              `INSERT INTO jumanji_rooms (id, code, host_id, max_players, players) VALUES (gen_random_uuid(), $1, $2, $3, $4) RETURNING *`,
+              [code(), tgId, maxPlayers, JSON.stringify([normPlayer({tgId,name:playerName,socketId:socket.id})])]);
             room = rowToRoom(rows[0]); break;
           } catch(e){ if(!isUniqueViolation(e)||i===4) throw e; }
         }
@@ -118,7 +182,7 @@ export function registerJumanjiHandlers(io) {
       try{
         const c = upCode(payload.code);
         const joined = await mutateRoom(`code = $1 AND status = 'lobby'`, [c], (r) => {
-          if (r.players.some(p => p.tgId === tgId) || r.players.length >= MAX_PLAYERS) return { fail: 'full' };
+          if (r.players.some(p => p.tgId === tgId) || r.players.length >= r.maxPlayers) return { fail: 'full' };
           r.players.push(normPlayer({tgId,name:playerName,socketId:socket.id}));
         });
         if(!joined || joined.error){
@@ -129,6 +193,21 @@ export function registerJumanjiHandlers(io) {
         const room = joined.room;
         await socket.join(room.code);io.to(room.code).emit('jumanji:updated',safeRoom(room));send(ack,{ok:true,room:safeRoom(room)});
       }catch(e){console.error('[Jumanji] join',e);fail(ack,'Xonaga qo‘shilish amalga oshmadi.');}
+    });
+    socket.on('jumanji:add_bot', async (payload = {}, ack) => {
+      try {
+        const res = await mutateRoom("code = $1 AND status = 'lobby' AND host_id = $2", [upCode(payload.code), tgId], (room) => {
+          if (room.players.length >= room.maxPlayers) return { fail: 'Xona allaqachon to‘la.' };
+          const botNo = room.players.filter(p => p.isBot).length + 1;
+          const botId = 'bot:' + crypto.randomUUID();
+          const hero = HEROES[(botNo - 1) % HEROES.length];
+          room.players.push(normPlayer({ tgId: botId, name: 'AI Bot ' + botNo, heroId: hero.id, isBot: true }));
+        });
+        if (!res) return fail(ack, 'Botni faqat xona egasi qo‘sha oladi.');
+        if (res.error) return fail(ack, res.error);
+        io.to(res.room.code).emit('jumanji:updated', safeRoom(res.room));
+        send(ack, { ok: true, room: safeRoom(res.room) });
+      } catch (e) { console.error('[Jumanji] add_bot', e); fail(ack, 'Bot qo‘shilmadi.'); }
     });
     socket.on('jumanji:choose_hero',async(payload={},ack)=>{
       try{
@@ -145,6 +224,7 @@ export function registerJumanjiHandlers(io) {
       try{
         const res = await mutateRoom(`code = $1 AND status = 'lobby'`, [payload.code], (r) => {
           if(r.hostId!==tgId) return { fail: 'O‘yinni faqat xona egasi boshlaydi.' };
+          if(r.players.length !== r.maxPlayers) return { fail: 'Xonadagi barcha joylarni o‘yinchi yoki bot bilan to‘ldiring.' };
           if(r.players.length<MIN_PLAYERS) return { fail: 'Kamida 2 o‘yinchi kerak.' };
           r.status='active'; r.turnIndex=0;
         });
@@ -169,7 +249,7 @@ export function registerJumanjiHandlers(io) {
         });
         if(!res)return fail(ack,'Faol o‘yin topilmadi.');
         if(res.error)return fail(ack,res.error);
-        await persistResult(res.room);io.to(res.room.code).emit('jumanji:updated',safeRoom(res.room));send(ack,{ok:true,room:safeRoom(res.room)});
+        await persistResult(res.room);io.to(res.room.code).emit('jumanji:updated',safeRoom(res.room));send(ack,{ok:true,room:safeRoom(res.room)}); await runBotTurns(io, res.room.code);
       }catch(e){console.error('[Jumanji] roll',e);fail(ack,'Kubik tashlashda xato.');}
     });
     socket.on('jumanji:vote',async(payload={},ack)=>{
@@ -193,6 +273,7 @@ export function registerJumanjiHandlers(io) {
         if(!res)return fail(ack,'Jamoaviy ovoz berish mavjud emas.');
         if(res.error)return fail(ack,res.error);
         io.to(res.room.code).emit('jumanji:updated',safeRoom(res.room));
+        await runBotTurns(io, res.room.code);
         send(ack,{ok:true,room:safeRoom(res.room),resolved:res.out.resolved});
       }catch(e){console.error('[Jumanji] vote',e);fail(ack,'Ovoz saqlanmadi.');}
     });
@@ -212,7 +293,7 @@ export function registerJumanjiHandlers(io) {
         });
         if(!res)return fail(ack,'Topshiriq sizga tegishli emas.');
         if(res.error)return fail(ack,res.error);
-        await persistResult(res.room);io.to(res.room.code).emit('jumanji:updated',safeRoom(res.room));send(ack,{ok:true,room:safeRoom(res.room),correct:res.out.correct});
+        await persistResult(res.room);io.to(res.room.code).emit('jumanji:updated',safeRoom(res.room));await runBotTurns(io,res.room.code);send(ack,{ok:true,room:safeRoom(res.room),correct:res.out.correct});
       }catch(e){console.error('[Jumanji] answer',e);fail(ack,'Javobni saqlab bo‘lmadi.');}
     });
     socket.on('jumanji:leave',async(payload={},ack)=>{
