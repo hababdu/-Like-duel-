@@ -178,8 +178,10 @@ CREATE TABLE IF NOT EXISTS jumanji_rooms (
   current_event jsonb,
   winner_id text NOT NULL DEFAULT '',
   created_at timestamptz NOT NULL DEFAULT now(),
-  updated_at timestamptz NOT NULL DEFAULT now()
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  max_players integer NOT NULL DEFAULT 8 CHECK (max_players BETWEEN 2 AND 8)
 );
+ALTER TABLE jumanji_rooms ADD COLUMN IF NOT EXISTS max_players integer NOT NULL DEFAULT 8 CHECK (max_players BETWEEN 2 AND 8);
 
 CREATE TABLE IF NOT EXISTS jumanji_history (
   id uuid PRIMARY KEY,
