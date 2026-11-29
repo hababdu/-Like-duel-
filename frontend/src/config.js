@@ -2,7 +2,7 @@
 export const API_URL =
   process.env.REACT_APP_API_URL ||
   (process.env.NODE_ENV === 'production'
-    ? 'https://telegram-bot-server-2-matj.onrender.com'
+    ? 'https://like-duel-api.onrender.com'
     : 'http://localhost:10000');
 
 // Google / Apple kirish (ilova uchun). Qiymatlar .env dan olinadi.

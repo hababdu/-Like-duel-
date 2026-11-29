@@ -13,10 +13,13 @@ const request = (socket, event, payload={}) => new Promise((resolve,reject)=>{
 export default function JumanjiGame({socket,user,onBack,onNotification}){
   const [room,setRoom]=useState(null);
   const [code,setCode]=useState('');
+  const [maxPlayers,setMaxPlayers]=useState(4);
   const [busy,setBusy]=useState(false);
   const [error,setError]=useState('');
   const [answer,setAnswer]=useState(null);
   const me=room?.players?.find(p=>p.tgId===String(user?.tgId));
+  const botCount=room?.players?.filter(p=>p.isBot).length||0;
+  const roomFull=!!room&&room.players.length>=room.maxPlayers;
   const isHost=room?.hostId===String(user?.tgId);
   const current=room?.players?.[room?.turnIndex];
   const act=async(event,payload={})=>{
@@ -60,19 +63,20 @@ export default function JumanjiGame({socket,user,onBack,onNotification}){
     {!room?<section className="jumanji-panel">
       <div className="jumanji-hero-art">🌴 🐾 🌿</div><h3>Sarguzasht boshlansin!</h3>
       <p>Do‘stlaringiz bilan xarita bo‘ylab yuring, jumboqlarni yeching va marraga birinchi yetib boring.</p>
-      <button className="jumanji-primary" disabled={busy||!socket.connected} onClick={()=>act('jumanji:create')}>＋ Yangi xona yaratish</button>
+      <label className="jumanji-size-label">Xona hajmi</label><select className="jumanji-size-select" value={maxPlayers} onChange={e=>setMaxPlayers(Number(e.target.value))} disabled={busy}><option value={2}>2 kishilik</option><option value={3}>3 kishilik</option><option value={4}>4 kishilik</option><option value={5}>5 kishilik</option><option value={6}>6 kishilik</option><option value={7}>7 kishilik</option><option value={8}>8 kishilik</option></select>
+      <button className="jumanji-primary" disabled={busy||!socket.connected} onClick={()=>act('jumanji:create',{maxPlayers})}>＋ Yangi xona yaratish</button>
       <div className="jumanji-divider">YOKI XONA KODI</div>
       <input value={code} onChange={e=>setCode(e.target.value.toUpperCase().replace(/[^A-HJ-NP-Z2-9]/g,'').slice(0,6))} placeholder="6 xonali kod" maxLength={6}/>
       <button className="jumanji-secondary" disabled={busy||code.length!==6||!socket.connected} onClick={()=>act('jumanji:join',{code})}>Xonaga qo‘shilish</button>
       <small>2–8 nafar o‘yinchi · Birgalikdagi sarguzasht</small>
     </section>:<>
-      <section className="jumanji-roomtop"><div><small>XONA KODI</small><strong>{room.code}</strong></div><span>{room.players.length}/8 o‘yinchi</span></section>
+      <section className="jumanji-roomtop"><div><small>XONA KODI</small><strong>{room.code}</strong></div><span>{room.players.length}/{room.maxPlayers} o‘yinchi</span></section>
       <section className="jumanji-panel">
         <h3>{room.status==='lobby'?'Qahramoningizni tanlang':'Sarguzasht xaritasi'}</h3>
         {room.status==='lobby'?<>
           <div className="jumanji-heroes">{room.heroes.map(h=><button key={h.id} className={me?.heroId===h.id?'selected':''} disabled={busy} onClick={()=>act('jumanji:choose_hero',{code:room.code,heroId:h.id})}><b>{({scout:'🧭',scholar:'📚',guardian:'🛡️',explorer:'🗺️'})[h.id]}</b><strong>{h.name}</strong><small>{h.ability}</small></button>)}</div>
-          <div className="jumanji-players">{room.players.map(p=><div key={p.tgId}><span>🧑‍🚀 {p.name}{p.tgId===String(user?.tgId)?' (Siz)':''}</span><small>{room.heroes.find(h=>h.id===p.heroId)?.name||'Izquvar'}</small></div>)}</div>
-          {isHost&&<button className="jumanji-primary" disabled={busy||room.players.length<2} onClick={()=>act('jumanji:start',{code:room.code})}>Sarguzashtni boshlash</button>}
+          <div className="jumanji-players">{room.players.map(p=><div key={p.tgId}><span>🧑‍🚀 {p.name}{p.tgId===String(user?.tgId)?' (Siz)':''}{p.isBot?' · 🤖 BOT':''}</span><small>{room.heroes.find(h=>h.id===p.heroId)?.name||'Izquvar'}</small></div>)}</div>
+          {isHost&&<><p className="jumanji-lobby-count">Joylar: {room.players.length}/{room.maxPlayers} · Botlar: {botCount}</p><button className="jumanji-secondary" disabled={busy||roomFull} onClick={()=>act('jumanji:add_bot',{code:room.code})}>＋ Bot qo‘shish</button><button className="jumanji-primary" disabled={busy||!roomFull} onClick={()=>act('jumanji:start',{code:room.code})}>Sarguzashtni boshlash</button></>}
           <button className="jumanji-quiet" onClick={async()=>{await act('jumanji:leave',{code:room.code});setRoom(null);}}>Xonadan chiqish</button>
         </>:<>
           <div className="jumanji-board"><div className="jumanji-path">{Array.from({length:30},(_,i)=><div key={i} className={room.players.some(p=>p.position===i+1)?'occupied':''}><small>{i+1}</small>{room.players.filter(p=>p.position===i+1).map(p=><span key={p.tgId} title={p.name}>{p.tgId===String(user?.tgId)?'🟢':'🔵'}</span>)}</div>)}</div></div>
