@@ -224,8 +224,7 @@ export function registerJumanjiHandlers(io) {
       try{
         const res = await mutateRoom(`code = $1 AND status = 'lobby'`, [payload.code], (r) => {
           if(r.hostId!==tgId) return { fail: 'O‘yinni faqat xona egasi boshlaydi.' };
-          if(r.players.length !== r.maxPlayers) return { fail: 'Xonadagi barcha joylarni o‘yinchi yoki bot bilan to‘ldiring.' };
-          if(r.players.length<MIN_PLAYERS) return { fail: 'Kamida 2 o‘yinchi kerak.' };
+          if(r.players.length<MIN_PLAYERS) return { fail: 'Kamida 2 o‘yinchi kerak. Bot qo‘shing yoki do‘stlaringizni kuting.' };
           r.status='active'; r.turnIndex=0;
         });
         if(!res) return fail(ack,'O‘yinni faqat xona egasi boshlaydi.');
