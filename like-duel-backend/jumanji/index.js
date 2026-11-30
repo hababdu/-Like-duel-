@@ -209,6 +209,19 @@ export function registerJumanjiHandlers(io) {
         send(ack, { ok: true, room: safeRoom(res.room) });
       } catch (e) { console.error('[Jumanji] add_bot', e); fail(ack, 'Bot qo‘shilmadi.'); }
     });
+    socket.on('jumanji:remove_bot', async (payload = {}, ack) => {
+      try {
+        const res = await mutateRoom("code = $1 AND status = 'lobby' AND host_id = $2", [upCode(payload.code), tgId], (room) => {
+          const idx = room.players.findIndex(p => p.isBot && p.tgId === String(payload.botId));
+          if (idx === -1) return { fail: 'Bot topilmadi.' };
+          room.players.splice(idx, 1);
+        });
+        if (!res) return fail(ack, 'Botni faqat xona egasi olib tashlay oladi.');
+        if (res.error) return fail(ack, res.error);
+        io.to(res.room.code).emit('jumanji:updated', safeRoom(res.room));
+        send(ack, { ok: true, room: safeRoom(res.room) });
+      } catch (e) { console.error('[Jumanji] remove_bot', e); fail(ack, 'Bot olib tashlanmadi.'); }
+    });
     socket.on('jumanji:choose_hero',async(payload={},ack)=>{
       try{
         const res = await mutateRoom(`code = $1 AND status = 'lobby' AND players @> $2::jsonb`, [payload.code, holds(tgId)], (r) => {
